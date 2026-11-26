@@ -42,7 +42,7 @@ use git::{
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
         Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
-        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        Worktree as GitWorktree, delete_branch_flag, is_binary_content, is_dubious_ownership_error,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -614,7 +614,7 @@ impl language::File for IndexTextFile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GitAccess {
     /// Either:
     /// - the user owns `.git`
@@ -625,8 +625,9 @@ pub enum GitAccess {
 
     /// The user is not the owner of `.git`, and one of the following is true:
     /// - the directory is not marked as safe (git config safe.directory)
-    /// - the user does not have OS-level read permissions to `.git`
     No,
+
+    Error(SharedString),
 }
 
 enum GitStoreState {
@@ -6649,7 +6650,7 @@ impl Repository {
                     cx,
                 )
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| format!("{err:#}"))
             })
             .shared();
         self.job_sender.close_channel();
@@ -10847,18 +10848,23 @@ impl Repository {
         ids
     }
 
-    pub fn access(&mut self, _cx: &App) -> oneshot::Receiver<GitAccess> {
-        self.send_job("access", None, move |git_repo, _cx| async move {
-            match git_repo {
+    pub fn access(&self, cx: &App) -> Task<GitAccess> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await {
                 // TODO: Correctly handle remote repositories, where the user
                 // that's running the Zed remote may not own the `.git/`
                 // directory. For now we just return `GitAccess::Yes` so that
                 // remoting continues working as expected.
-                RepositoryState::Remote(..) => GitAccess::Yes,
-                RepositoryState::Local(state) => match state.backend.check_access().await {
-                    Ok(_) => GitAccess::Yes,
-                    Err(_) => GitAccess::No,
+                Ok(RepositoryState::Remote(..)) => GitAccess::Yes,
+                Ok(RepositoryState::Local(state)) => match state.backend.check_access().await {
+                    Ok(()) => GitAccess::Yes,
+                    Err(error) if is_dubious_ownership_error(&error) => GitAccess::No,
+                    Err(error) => {
+                        GitAccess::Error(SharedString::from(format!("{error:#}").trim().to_owned()))
+                    }
                 },
+                Err(error) => GitAccess::Error(SharedString::from(error)),
             }
         })
     }

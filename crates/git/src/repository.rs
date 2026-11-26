@@ -1196,7 +1196,7 @@ impl RealGitRepository {
         let any_git_binary_path = system_git_binary_path
             .clone()
             .or(bundled_git_binary_path)
-            .context("no git binary available")?;
+            .context("no git binary found in PATH")?;
         log::info!(
             "opening git repository at {dotgit_path:?} using git binary {any_git_binary_path:?}"
         );
@@ -4023,6 +4023,21 @@ fn remote_command_output(output: Output) -> Result<RemoteCommandOutput> {
     })
 }
 
+pub fn is_dubious_ownership_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<GitBinaryCommandError>()
+        .is_some_and(|error| error.stderr.contains("--add safe.directory"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn git_command_error(stderr: &str) -> anyhow::Error {
+    anyhow::Error::from(GitBinaryCommandError {
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+        status: ExitStatus::default(),
+    })
+}
+
 #[derive(Error, Debug)]
 #[error("Git command failed:\n{stdout}{stderr}\n")]
 struct GitBinaryCommandError {
@@ -4969,9 +4984,50 @@ mod tests {
         )
         .unwrap();
 
-        assert!(repository.check_access().await.is_err());
+        let error = repository.check_access().await.unwrap_err();
+        assert!(error.is::<GitBinaryCommandError>(), "{error:#}");
+        assert!(!is_dubious_ownership_error(&error));
         git_init_repo(repo_dir.path());
         assert!(repository.check_access().await.is_ok());
+
+        let error = repository
+            .git_binary()
+            .envs(HashMap::from_iter([(
+                "GIT_TEST_ASSUME_DIFFERENT_OWNER".to_owned(),
+                "1".to_owned(),
+            )]))
+            .run(&["rev-parse"])
+            .await
+            .expect_err("GIT_TEST_ASSUME_DIFFERENT_OWNER needs git 2.35.3 or newer");
+        assert!(is_dubious_ownership_error(&error), "{error:#}");
+    }
+
+    #[test]
+    fn test_is_dubious_ownership_error() {
+        assert_eq!(
+            [
+                git_command_error(
+                    "fatal : propriétaire douteux détecté dans le dépôt à '/repo'\n\
+                     Pour ajouter une exception pour ce dépôt, lancez :\n\
+                     \n\
+                     \tgit config --global --add safe.directory /repo\n",
+                ),
+                git_command_error(
+                    "fatal: unsafe repository ('/repo' is owned by someone else)\n\
+                     To add an exception for this directory, call:\n\
+                     \n\
+                     \tgit config --global --add safe.directory /repo\n",
+                ),
+                git_command_error(
+                    "fatal: not a git repository: '/home/user/safe.directory/.git'\n"
+                ),
+                anyhow!("no git binary found in PATH"),
+            ]
+            .iter()
+            .map(is_dubious_ownership_error)
+            .collect::<Vec<_>>(),
+            [true, true, false, false],
+        );
     }
 
     #[gpui::test]

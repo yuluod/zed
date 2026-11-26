@@ -75,6 +75,7 @@ pub struct FakeGitRepositoryState {
     pub remotes: HashMap<String, String>,
     pub simulated_index_write_error_message: Option<String>,
     pub simulated_graph_error: Option<String>,
+    pub simulated_check_access_error: Option<String>,
     /// Revisions that fail any `load_revisions` call that includes them.
     pub simulated_unreadable_revisions: HashSet<String>,
     /// The revisions passed to each `load_revisions` call.
@@ -105,6 +106,7 @@ impl FakeGitRepositoryState {
             branch_upstreams: Default::default(),
             simulated_index_write_error_message: Default::default(),
             simulated_graph_error: None,
+            simulated_check_access_error: None,
             simulated_unreadable_revisions: HashSet::default(),
             load_revisions_calls: Vec::new(),
             branches_requiring_force_delete: Default::default(),
@@ -688,6 +690,13 @@ impl GitRepository for FakeGitRepository {
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<git::stash::GitStash>> {
         self.with_state_async(false, |state| Ok(state.stash_entries.clone()))
+    }
+
+    fn check_access(&self) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(false, |state| match &state.simulated_check_access_error {
+            Some(stderr) => Err(git::repository::git_command_error(stderr)),
+            None => Ok(()),
+        })
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<git::repository::BranchesScanResult>> {
